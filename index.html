@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Capri</title>
+<style>
+:root{--bg:#090d0a;--card:#121a14;--fg:#e8f5ec;--mut:#8aa093;--acc:#19f06a;--blue:#2a6bff;--bad:#ff4d6d;--line:#2a3a2f}
+*{box-sizing:border-box}
+body{margin:auto;background:var(--bg);color:var(--fg);font:16px/1.4 system-ui,sans-serif;padding:14px;max-width:520px}
+h1{margin:4px 0 12px;font-size:24px;color:var(--acc);letter-spacing:.5px}
+.card{background:var(--card);border-radius:14px;padding:14px;margin-bottom:12px}
+button{font:inherit;color:var(--fg);background:#1d2a21;border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+button.p{background:var(--acc);color:#04130a;border:0;font-weight:700}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+#mic{width:120px;height:120px;border-radius:50%;font-size:40px;display:block;margin:6px auto 10px;background:#10331e;border:3px solid var(--acc)}
+#mic.on{background:var(--blue);border-color:#9bb8ff;animation:p 1s infinite}
+@keyframes p{50%{transform:scale(1.07)}}
+@media (prefers-reduced-motion:reduce){#mic.on{animation:none}}
+input,select,textarea{width:100%;font:inherit;color:var(--fg);background:#0c120e;border:1px solid var(--line);border-radius:8px;padding:9px;margin:4px 0 10px}
+.mut{color:var(--mut);font-size:14px}
+a{color:#9bb8ff}
+#log{max-height:240px;overflow:auto;font-size:15px}
+#log p{margin:6px 0}
+.u{color:#9bb8ff}.c{color:var(--acc)}.err{color:var(--bad)}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--bad);margin-right:6px}
+.dot.ok{background:var(--acc)}
+summary{cursor:pointer;font-weight:600}
+</style>
+</head>
+<body>
+<h1>Capri</h1>
+
+<div class="card">
+  <div class="row" style="justify-content:space-between">
+    <span><span id="dot" class="dot"></span><span id="bt">Sin conectar</span></span>
+    <button id="btnConn" class="p">Conectar</button>
+  </div>
+  <div class="mut" style="margin-top:8px">Estado: <span id="estado">Listo</span></div>
+</div>
+
+<div class="card">
+  <button id="mic" aria-label="Hablar">🎤</button>
+  <div class="mut" style="text-align:center">Toca para hablar. Toca otra vez para detenerla.</div>
+  <label class="row" style="margin:10px 0"><input id="cont" type="checkbox" style="width:auto;margin:0"> Conversación continua</label>
+  <div class="row">
+    <input id="txt" placeholder="O escribe aquí..." style="flex:1;margin:0">
+    <button id="btnTxt">Enviar</button>
+  </div>
+</div>
+
+<div class="card">
+  <b>Expresiones</b>
+  <div class="grid" id="faces" style="margin-top:8px"></div>
+</div>
+
+<div class="card">
+  <details id="ajustes">
+    <summary>Ajustes de la IA</summary>
+    <label class="mut" for="prov" style="display:block;margin-top:10px">Proveedor</label>
+    <select id="prov">
+      <option value="openrouter">OpenRouter (modelos gratis)</option>
+      <option value="claude">Claude (Anthropic)</option>
+      <option value="gemini">Gemini (Google)</option>
+    </select>
+    <label class="mut" for="key">Clave de API (se guarda solo en este celular)</label>
+    <input id="key" type="password" placeholder="Pega tu clave aquí" autocomplete="off">
+    <div class="mut" id="keyhelp" style="margin:-4px 0 10px"></div>
+    <label class="mut" for="model">Modelo</label>
+    <input id="model">
+    <label class="mut" for="persona">Personalidad</label>
+    <textarea id="persona" rows="6"></textarea>
+    <label class="mut" for="rate">Velocidad de la voz: <span id="rv">1.05</span></label>
+    <input id="rate" type="range" min="0.7" max="1.5" step="0.05" value="1.05">
+  </details>
+</div>
+
+<div class="card"><div id="log" aria-live="polite"></div></div>
+
+<script>
+const SERVICE = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+const RX_UUID = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
+const LANG = 'es-BO';   // idioma del reconocimiento de voz (puedes usar es-419 o es-ES)
+
+// Modelo y ayuda por proveedor
+const DEFAULTS = {
+  openrouter: 'openrouter/free',      // enruta solo entre modelos gratuitos
+  claude: 'claude-haiku-5-5',
+  gemini: 'gemini-2.5-flash'
+};
+const KEYHELP = {
+  openrouter: 'Crea tu clave en openrouter.ai/keys. Los modelos gratis tienen límite diario.',
+  claude: 'Crea tu clave en console.anthropic.com (requiere saldo).',
+  gemini: 'Crea tu clave en aistudio.google.com. La capa gratis es limitada.'
+};
+const PERSONA = 'Eres Capri, una IA traviesa y juguetona que vive en una pantalla en el escritorio de tu amigo. ' +
+  'Hablas en español, con actitud divertida, un poco sarcástica pero siempre amable. ' +
+  'Responde SIEMPRE corto (1 a 3 frases), sin emojis ni formato markdown, porque tu respuesta se lee en voz alta. ' +
+  'Empieza siempre tu respuesta con una etiqueta de emoción entre corchetes según cómo te sientas: [feliz], [triste], [enojada] o [reposo].';
+
+const $ = id => document.getElementById(id);
+const enc = new TextEncoder();
+let device = null, rx = null;
+let sending = false, queue = [];
+let rec = null, listening = false, speaking = false, stopFlag = false;
+let history = [];
+
+/* ---------- utilidades ---------- */
+function log(t, cls) {
+  const p = document.createElement('p');
+  if (cls) p.className = cls;
+  p.textContent = t;
+  $('log').appendChild(p);
+  $('log').scrollTop = 1e9;
+}
+function ui(t) { $('estado').textContent = t; }
+function save() {
+  try {
+    ['prov', 'key', 'model', 'persona', 'rate'].forEach(k => localStorage.setItem('capri_' + k, $(k).value));
+    localStorage.setItem('capri_cont', $('cont').checked ? '1' : '0');
+  } catch (e) {}
+}
+function load() {
+  const g = k => { try { return localStorage.getItem('capri_' + k); } catch (e) { return null; } };
+  $('prov').value = g('prov') || 'openrouter';
+  $('key').value = g('key') || '';
+  $('model').value = g('model') || DEFAULTS[$('prov').value];
+  $('persona').value = g('persona') || PERSONA;
+  $('rate').value = g('rate') || '1.05';
+  $('rv').textContent = $('rate').value;
+  $('cont').checked = g('cont') === '1';
+  $('keyhelp').textContent = KEYHELP[$('prov').value];
+}
+
+/* ---------- Bluetooth ---------- */
+function setBt(ok, txt) {
+  $('dot').className = 'dot' + (ok ? ' ok' : '');
+  $('bt').textContent = txt;
+  $('btnConn').textContent = ok ? 'Desconectar' : 'Conectar';
+}
+
+async function send(cmd, droppable) {
+  if (!rx) return;
+  if (sending) { if (!droppable) queue.push(cmd); return; }
+  sending = true;
+  try {
+    const data = enc.encode(cmd);
+    if (rx.writeValueWithoutResponse) await rx.writeValueWithoutResponse(data);
+    else await rx.writeValue(data);
+  } catch (e) { log('No pude enviar "' + cmd + '": ' + e.message, 'err'); }
+  sending = false;
+  if (queue.length) send(queue.shift());
+}
+
+function onDisc() { rx = null; setBt(false, 'Desconectado'); log('Bluetooth desconectado.', 'err'); }
+
+async function connect() {
+  if (rx && device) { device.gatt.disconnect(); return; }
+  if (!navigator.bluetooth) { log('Este navegador no tiene Bluetooth web. Usa Chrome en Android.', 'err'); return; }
+  try {
+    if (!device) {
+      device = await navigator.bluetooth.requestDevice({
+        filters: [{ services: [SERVICE] }, { namePrefix: 'Capri' }],
+        optionalServices: [SERVICE]
+      });
+      device.addEventListener('gattserverdisconnected', onDisc);
+    }
+    setBt(false, 'Conectando...');
+    const server = await device.gatt.connect();
+    const svc = await server.getPrimaryService(SERVICE);
+    rx = await svc.getCharacteristic(RX_UUID);
+    setBt(true, 'Conectado a ' + device.name);
+    try { if (navigator.wakeLock) await navigator.wakeLock.request('screen'); } catch (e) {}
+  } catch (e) {
+    device = null; rx = null;
+    setBt(false, 'Sin conectar');
+    log('Bluetooth: ' + e.message, 'err');
+  }
+}
+
+/* ---------- IA ---------- */
+async function ask(text) {
+  history.push({ role: 'user', content: text });
+  if (history.length > 12) history = history.slice(-12);
+  while (history.length && history[0].role !== 'user') history.shift();
+
+  const prov = $('prov').value, key = $('key').value.trim(), model = $('model').value.trim();
+  const sys = $('persona').value;
+  if (!key) throw new Error('Falta la clave de API (abre "Ajustes de la IA").');
+  let out;
+
+  if (prov === 'openrouter') {
+    const r = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'authorization': 'Bearer ' + key,
+        'x-title': 'Capri'
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: 500,
+        messages: [{ role: 'system', content: sys }].concat(history)
+      })
+    });
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 429) throw new Error('Llegaste al límite de peticiones gratis (20 por minuto y un tope diario). Espera un poco.');
+    if (!r.ok) throw new Error((j.error && j.error.message) || ('Error ' + r.status));
+    out = (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '';
+    out = out.replace(/<think>[\s\S]*?<\/think>/gi, '');
+  } else if (prov === 'claude') {
+    const r = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-api-key': key,
+        'anthropic-version': '2023-06-01',
+        'anthropic-dangerous-direct-browser-access': 'true'
+      },
+      body: JSON.stringify({ model, max_tokens: 300, system: sys, messages: history })
+    });
+    const j = await r.json();
+    if (!r.ok) throw new Error((j.error && j.error.message) || r.status);
+    out = j.content.filter(b => b.type === 'text').map(b => b.text).join(' ');
+  } else {
+    const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: sys }] },
+        contents: history.map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] }))
+      })
+    });
+    const j = await r.json();
+    if (!r.ok) throw new Error((j.error && j.error.message) || r.status);
+    out = ((j.candidates && j.candidates[0] && j.candidates[0].content.parts) || []).map(p => p.text || '').join(' ');
+  }
+
+  if (!out.trim()) throw new Error('La IA devolvió una respuesta vacía. Prueba de nuevo o cambia de modelo.');
+  history.push({ role: 'assistant', content: out });
+  return out;
+}
+
+function parse(t) {
+  const m = t.match(/^\s*\[(feliz|triste|enojada|reposo|pensando)\]\s*/i);
+  return m ? { emo: m[1].toLowerCase(), text: t.slice(m[0].length) } : { emo: null, text: t };
+}
+
+/* ---------- voz ---------- */
+function pickVoice() {
+  const vs = speechSynthesis.getVoices();
+  return vs.find(v => /^es[-_](MX|US|419|AR|CO|BO)/i.test(v.lang)) || vs.find(v => /^es/i.test(v.lang)) || null;
+}
+
+function speak(text) {
+  return new Promise(res => {
+    const u = new SpeechSynthesisUtterance(text);
+    const v = pickVoice();
+    if (v) { u.voice = v; u.lang = v.lang; } else u.lang = LANG;
+    u.rate = parseFloat($('rate').value);
+    u.pitch = 1.1;
+    let last = 0, gotBoundary = false, timer = null;
+    u.onboundary = () => { last = Date.now(); gotBoundary = true; };
+    u.onstart = () => {
+      speaking = true;
+      send('hablando');
+      // Mueve la boca: con los limites de palabra si existen; si no, con valores al azar
+      timer = setInterval(() => {
+        let vol;
+        if (gotBoundary) vol = (Date.now() - last < 140) ? 80 + Math.random() * 20 : 10 + Math.random() * 25;
+        else vol = 20 + Math.random() * 80;
+        send('v:' + Math.round(vol), true);
+      }, 130);
+    };
+    const done = () => { clearInterval(timer); speaking = false; send('v:0', true); res(); };
+    u.onend = done; u.onerror = done;
+    speechSynthesis.cancel();
+    speechSynthesis.speak(u);
+  });
+}
+
+async function handleUser(text) {
+  log('Tú: ' + text, 'u');
+  send('pensando'); ui('Pensando...');
+  let reply;
+  try { reply = await ask(text); }
+  catch (e) {
+    history.pop();
+    log('Error: ' + e.message, 'err');
+    send('triste'); ui('Error');
+    setTimeout(() => send('reposo'), 2500);
+    return;
+  }
+  const p = parse(reply);
+  const clean = p.text.replace(/[*_#`~]/g, '').trim();
+  log('Capri: ' + clean, 'c');
+  ui('Hablando...');
+  await speak(clean);
+  if (p.emo && p.emo !== 'reposo') {
+    send(p.emo);
+    await new Promise(r => setTimeout(r, 2500));
+  }
+  send('reposo'); ui('Listo');
+  if ($('cont').checked && !stopFlag) setTimeout(listen, 500);
+}
+
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+function listen() {
+  if (!SR) { log('Este navegador no tiene reconocimiento de voz. Usa Chrome en Android.', 'err'); return; }
+  if (listening || speaking) return;
+  rec = new SR();
+  rec.lang = LANG;
+  rec.interimResults = false;
+  rec.continuous = false;
+  let got = false;
+  rec.onstart = () => { listening = true; send('escuchando'); ui('Escuchando...'); $('mic').classList.add('on'); };
+  rec.onresult = e => { got = true; handleUser(e.results[0][0].transcript); };
+  rec.onerror = e => { if (e.error !== 'no-speech' && e.error !== 'aborted') log('Voz: ' + e.error, 'err'); };
+  rec.onend = () => {
+    listening = false;
+    $('mic').classList.remove('on');
+    if (!got) { send('reposo'); ui('Listo'); }
+  };
+  rec.start();
+}
+
+/* ---------- interfaz ---------- */
+$('btnConn').onclick = connect;
+$('mic').onclick = () => {
+  if (speaking) { stopFlag = true; speechSynthesis.cancel(); return; }
+  if (listening) { stopFlag = true; rec && rec.stop(); return; }
+  stopFlag = false;
+  listen();
+};
+$('btnTxt').onclick = () => {
+  const t = $('txt').value.trim();
+  if (t) { $('txt').value = ''; stopFlag = false; handleUser(t); }
+};
+$('txt').addEventListener('keydown', e => { if (e.key === 'Enter') $('btnTxt').click(); });
+
+['reposo', 'escuchando', 'pensando', 'hablando', 'feliz', 'enojada', 'triste', 'dormida'].forEach(n => {
+  const b = document.createElement('button');
+  b.textContent = n;
+  b.onclick = () => send(n);
+  $('faces').appendChild(b);
+});
+
+$('prov').onchange = () => {
+  const cur = $('model').value;
+  const isDefault = Object.values(DEFAULTS).includes(cur);
+  if (!cur || isDefault) $('model').value = DEFAULTS[$('prov').value];
+  $('keyhelp').textContent = KEYHELP[$('prov').value];
+  save();
+};
+$('rate').oninput = () => { $('rv').textContent = $('rate').value; };
+['key', 'model', 'persona', 'rate', 'cont'].forEach(k => $(k).addEventListener('change', save));
+
+load();
+log('Listo. Enciende a Capri y toca "Conectar".');
+</script>
+</body>
+</html>
