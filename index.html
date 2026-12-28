@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#090d0a">
 <title>Capri</title>
 <style>
 :root{--bg:#090d0a;--card:#121a14;--fg:#e8f5ec;--mut:#8aa093;--acc:#19f06a;--blue:#2a6bff;--bad:#ff4d6d;--line:#2a3a2f}
@@ -52,6 +53,12 @@ summary{cursor:pointer;font-weight:600}
 </div>
 
 <div class="card">
+  <b>Pantalla</b>
+  <div class="grid" id="pantalla" style="margin-top:8px"></div>
+  <div class="mut" style="margin-top:8px">El botón físico del circuito hace lo mismo: un toque alterna cara y reloj, y mantenerlo apaga la pantalla.</div>
+</div>
+
+<div class="card">
   <b>Expresiones</b>
   <div class="grid" id="faces" style="margin-top:8px"></div>
 </div>
@@ -83,6 +90,7 @@ summary{cursor:pointer;font-weight:600}
 const SERVICE = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
 const RX_UUID = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
 const LANG = 'es-BO';   // idioma del reconocimiento de voz (puedes usar es-419 o es-ES)
+const VER = '2';        // sube este numero para que la personalidad nueva reemplace a la guardada
 
 // Modelo y ayuda por proveedor
 const DEFAULTS = {
@@ -98,7 +106,7 @@ const KEYHELP = {
 const PERSONA = 'Eres Capri, una IA traviesa y juguetona que vive en una pantalla en el escritorio de tu amigo. ' +
   'Hablas en español, con actitud divertida, un poco sarcástica pero siempre amable. ' +
   'Responde SIEMPRE corto (1 a 3 frases), sin emojis ni formato markdown, porque tu respuesta se lee en voz alta. ' +
-  'Empieza siempre tu respuesta con una etiqueta de emoción entre corchetes según cómo te sientas: [feliz], [triste], [enojada] o [reposo].';
+  'Empieza siempre tu respuesta con una etiqueta de emoción entre corchetes según cómo te sientas: [feliz], [triste], [enojada], [guino] o [reposo].';
 
 const $ = id => document.getElementById(id);
 const enc = new TextEncoder();
@@ -120,18 +128,21 @@ function save() {
   try {
     ['prov', 'key', 'model', 'persona', 'rate'].forEach(k => localStorage.setItem('capri_' + k, $(k).value));
     localStorage.setItem('capri_cont', $('cont').checked ? '1' : '0');
+    localStorage.setItem('capri_ver', VER);
   } catch (e) {}
 }
 function load() {
   const g = k => { try { return localStorage.getItem('capri_' + k); } catch (e) { return null; } };
+  const fresh = g('ver') !== VER;       // primera vez con esta version: usa la personalidad nueva
   $('prov').value = g('prov') || 'openrouter';
   $('key').value = g('key') || '';
   $('model').value = g('model') || DEFAULTS[$('prov').value];
-  $('persona').value = g('persona') || PERSONA;
+  $('persona').value = fresh ? PERSONA : (g('persona') || PERSONA);
   $('rate').value = g('rate') || '1.05';
   $('rv').textContent = $('rate').value;
   $('cont').checked = g('cont') === '1';
   $('keyhelp').textContent = KEYHELP[$('prov').value];
+  save();
 }
 
 /* ---------- Bluetooth ---------- */
@@ -154,6 +165,15 @@ async function send(cmd, droppable) {
   if (queue.length) send(queue.shift());
 }
 
+// Manda la hora del celular al reloj del circuito (hora local, en segundos desde 1970)
+function syncTime() {
+  if (!rx) { log('Conecta primero a Capri.', 'err'); return; }
+  const d = new Date();
+  const local = Math.floor(Date.now() / 1000) - d.getTimezoneOffset() * 60;
+  send('t:' + local);
+  log('Hora enviada al reloj: ' + d.toLocaleString('es'));
+}
+
 function onDisc() { rx = null; setBt(false, 'Desconectado'); log('Bluetooth desconectado.', 'err'); }
 
 async function connect() {
@@ -172,6 +192,7 @@ async function connect() {
     const svc = await server.getPrimaryService(SERVICE);
     rx = await svc.getCharacteristic(RX_UUID);
     setBt(true, 'Conectado a ' + device.name);
+    syncTime();                                   // pone la hora del celular en el modulo DS3231
     try { if (navigator.wakeLock) await navigator.wakeLock.request('screen'); } catch (e) {}
   } catch (e) {
     device = null; rx = null;
@@ -244,8 +265,10 @@ async function ask(text) {
 }
 
 function parse(t) {
-  const m = t.match(/^\s*\[(feliz|triste|enojada|reposo|pensando)\]\s*/i);
-  return m ? { emo: m[1].toLowerCase(), text: t.slice(m[0].length) } : { emo: null, text: t };
+  const m = t.match(/^\s*\[(feliz|triste|enojada|reposo|pensando|guino|guiño)\]\s*/i);
+  if (!m) return { emo: null, text: t };
+  const emo = m[1].toLowerCase().replace('ñ', 'n');
+  return { emo, text: t.slice(m[0].length) };
 }
 
 /* ---------- voz ---------- */
@@ -341,7 +364,19 @@ $('btnTxt').onclick = () => {
 };
 $('txt').addEventListener('keydown', e => { if (e.key === 'Enter') $('btnTxt').click(); });
 
-['reposo', 'escuchando', 'pensando', 'hablando', 'feliz', 'enojada', 'triste', 'dormida'].forEach(n => {
+// Botones de la pantalla: reloj, cara, poner la hora y apagar
+[['Reloj', () => send('reloj')],
+ ['Cara', () => send('cara')],
+ ['Poner la hora', syncTime],
+ ['Apagar pantalla', () => send('apagar')]].forEach(([n, f]) => {
+  const b = document.createElement('button');
+  b.textContent = n;
+  b.onclick = f;
+  $('pantalla').appendChild(b);
+});
+
+// Botones de expresiones
+['reposo', 'escuchando', 'pensando', 'hablando', 'feliz', 'enojada', 'triste', 'dormida', 'guino', 'despertar', 'inicio'].forEach(n => {
   const b = document.createElement('button');
   b.textContent = n;
   b.onclick = () => send(n);
