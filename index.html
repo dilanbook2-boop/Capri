@@ -29,6 +29,11 @@ a{color:#9bb8ff}
 .dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--bad);margin-right:6px}
 .dot.ok{background:var(--acc)}
 summary{cursor:pointer;font-weight:600}
+.dpad{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;max-width:270px;margin:10px auto}
+.dpad button{height:62px;font-size:24px;touch-action:none;user-select:none;-webkit-user-select:none}
+.dpad button.stop{background:#5a1420;border-color:var(--bad);font-size:16px}
+#joy{position:relative;width:160px;height:160px;border-radius:50%;background:#0c120e;border:2px solid var(--line);margin:14px auto;touch-action:none}
+#knob{position:absolute;left:52px;top:52px;width:56px;height:56px;border-radius:50%;background:var(--acc);opacity:.85;pointer-events:none}
 </style>
 </head>
 <body>
@@ -56,6 +61,20 @@ summary{cursor:pointer;font-weight:600}
   <b>Pantalla</b>
   <div class="grid" id="pantalla" style="margin-top:8px"></div>
   <div class="mut" style="margin-top:8px">El botón físico del circuito hace lo mismo: un toque alterna cara y reloj, y mantenerlo apaga la pantalla.</div>
+</div>
+
+<div class="card">
+  <div class="row" style="justify-content:space-between">
+    <b>Robot</b>
+    <span><span id="rdot" class="dot"></span><span id="rbt">Sin conectar</span></span>
+  </div>
+  <button id="btnRobot" class="p" style="margin-top:8px;width:100%">Conectar robot</button>
+  <label class="mut" for="rspeed" style="display:block;margin-top:10px">Velocidad: <span id="rsv">60</span>%</label>
+  <input id="rspeed" type="range" min="10" max="100" value="60">
+  <div class="dpad" id="dpad"></div>
+  <div id="joy"><div id="knob"></div></div>
+  <div class="mut" style="text-align:center">Palanca: mueve el dedo para avanzar y girar. Al soltar, el robot se detiene.</div>
+  <div class="mut" style="margin-top:8px">Por voz: "avanza", "retrocede", "izquierda", "derecha" y "para".</div>
 </div>
 
 <div class="card">
@@ -306,6 +325,7 @@ function speak(text) {
 
 async function handleUser(text) {
   log('Tú: ' + text, 'u');
+  if (await robotVoice(text)) { if ($('cont').checked && !stopFlag) setTimeout(listen, 2000); return; }
   send('pensando'); ui('Pensando...');
   let reply;
   try { reply = await ask(text); }
@@ -392,6 +412,148 @@ $('prov').onchange = () => {
 };
 $('rate').oninput = () => { $('rv').textContent = $('rate').value; };
 ['key', 'model', 'persona', 'rate', 'cont'].forEach(k => $(k).addEventListener('change', save));
+
+/* ---------- Robot (segundo dispositivo Bluetooth) ---------- */
+const ROBOT_SERVICE = '6e400101-b5a3-f393-e0a9-e50e24dcca9e';
+const ROBOT_RX = '6e400102-b5a3-f393-e0a9-e50e24dcca9e';
+let rdev = null, rrx = null, rchain = Promise.resolve(), rpend = 0, hold = null;
+let joyX = 0, joyY = 0;
+
+function setRobot(ok, txt) {
+  $('rdot').className = 'dot' + (ok ? ' ok' : '');
+  $('rbt').textContent = txt;
+  $('btnRobot').textContent = ok ? 'Desconectar robot' : 'Conectar robot';
+}
+
+// Envia una orden al robot. Las de movimiento se descartan si el canal va atrasado;
+// las criticas (parar) siempre se envian.
+function rsend(cmd, critical) {
+  if (!rrx) return;
+  if (!critical && rpend > 1) return;
+  rpend++;
+  rchain = rchain.then(async () => {
+    try {
+      const d = enc.encode(cmd);
+      if (rrx.writeValueWithoutResponse) await rrx.writeValueWithoutResponse(d);
+      else await rrx.writeValue(d);
+    } catch (e) {}
+    rpend--;
+  });
+}
+
+function startHold(cmdFn) {        // repite la orden cada 120 ms mientras se mantiene presionado
+  stopHold();
+  const tick = () => rsend(cmdFn());
+  tick();
+  hold = setInterval(tick, 120);
+}
+function stopHold() { if (hold) { clearInterval(hold); hold = null; } }
+function rstop() {                  // parada: se envia dos veces por seguridad
+  stopHold();
+  rsend('S', true);
+  setTimeout(() => rsend('S', true), 120);
+}
+
+function speedPct() { return parseInt($('rspeed').value, 10); }
+function sendSpeed() { rsend(String(Math.round(speedPct() / 100 * 9)), true); }   // la velocidad de los botones va de 0 a 9
+
+async function connectRobot() {
+  if (rrx && rdev) { rstop(); setTimeout(() => rdev.gatt.disconnect(), 300); return; }
+  if (!navigator.bluetooth) { log('Este navegador no tiene Bluetooth web. Usa Chrome en Android.', 'err'); return; }
+  try {
+    if (!rdev) {
+      rdev = await navigator.bluetooth.requestDevice({
+        filters: [{ services: [ROBOT_SERVICE] }],
+        optionalServices: [ROBOT_SERVICE]
+      });
+      rdev.addEventListener('gattserverdisconnected', () => {
+        rrx = null; stopHold();
+        setRobot(false, 'Desconectado');
+        log('Robot desconectado.', 'err');
+      });
+    }
+    setRobot(false, 'Conectando...');
+    const server = await rdev.gatt.connect();
+    const svc = await server.getPrimaryService(ROBOT_SERVICE);
+    rrx = await svc.getCharacteristic(ROBOT_RX);
+    setRobot(true, 'Conectado a ' + rdev.name);
+    sendSpeed();
+  } catch (e) {
+    rdev = null; rrx = null;
+    setRobot(false, 'Sin conectar');
+    log('Robot: ' + e.message, 'err');
+  }
+}
+
+// Ordenes de movimiento por voz (no pasan por la IA, para que respondan rapido)
+function norm(s) { return s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, ''); }
+async function robotVoice(text) {
+  if (!rrx) return false;
+  const t = norm(text);
+  if (/\b(para|alto|detente|detener|stop|frena|quieto)\b/.test(t)) {
+    rstop(); log('Robot: parar', 'c');
+    send('guino'); setTimeout(() => send('reposo'), 1500);
+    return true;
+  }
+  let c = null, ms = 0;
+  if (/\b(avanza|adelante)\b/.test(t)) { c = 'F'; ms = 1500; }
+  else if (/\b(retrocede|atras|reversa)\b/.test(t)) { c = 'B'; ms = 1200; }
+  else if (/\b(izquierda)\b/.test(t)) { c = 'L'; ms = 450; }
+  else if (/\b(derecha)\b/.test(t)) { c = 'R'; ms = 450; }
+  if (!c) return false;
+  log('Robot: ' + c + ' (' + ms + ' ms)', 'c');
+  send('feliz');
+  startHold(() => c);
+  setTimeout(() => { rstop(); send('reposo'); }, ms);
+  return true;
+}
+
+$('btnRobot').onclick = connectRobot;
+$('rspeed').oninput = () => { $('rsv').textContent = $('rspeed').value; };
+$('rspeed').onchange = sendSpeed;
+
+// Cruceta: mientras se mantiene presionada repite la orden; al soltar, para
+[['G', '↖'], ['F', '↑'], ['I', '↗'], ['L', '←'], ['S', '■'], ['R', '→'], ['H', '↙'], ['B', '↓'], ['J', '↘']].forEach(([c, label]) => {
+  const b = document.createElement('button');
+  b.textContent = label;
+  if (c === 'S') {
+    b.className = 'stop';
+    b.onclick = rstop;
+  } else {
+    b.addEventListener('pointerdown', e => { b.setPointerCapture(e.pointerId); startHold(() => c); });
+    ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(ev => b.addEventListener(ev, rstop));
+  }
+  $('dpad').appendChild(b);
+});
+
+// Palanca: mezcla avance y giro en la velocidad de cada motor ("M:izquierdo,derecho")
+function joyCmd() {
+  const sp = speedPct() / 100;
+  let f = -joyY, t = joyX;
+  if (Math.abs(f) < 0.12) f = 0;
+  if (Math.abs(t) < 0.12) t = 0;
+  let l = f + t, r = f - t;
+  const m = Math.max(1, Math.abs(l), Math.abs(r));
+  l /= m; r /= m;
+  return 'M:' + Math.round(l * 255 * sp) + ',' + Math.round(r * 255 * sp);
+}
+function joyMove(e) {
+  const rc = $('joy').getBoundingClientRect();
+  let x = (e.clientX - (rc.left + rc.width / 2)) / (rc.width / 2);
+  let y = (e.clientY - (rc.top + rc.height / 2)) / (rc.height / 2);
+  const m = Math.hypot(x, y);
+  if (m > 1) { x /= m; y /= m; }
+  joyX = x; joyY = y;
+  $('knob').style.transform = 'translate(' + (x * 52) + 'px,' + (y * 52) + 'px)';
+}
+function joyEnd() {
+  joyX = 0; joyY = 0;
+  $('knob').style.transform = 'translate(0,0)';
+  rstop();
+}
+$('joy').addEventListener('pointerdown', e => { $('joy').setPointerCapture(e.pointerId); joyMove(e); startHold(joyCmd); });
+$('joy').addEventListener('pointermove', e => { if (hold) joyMove(e); });
+['pointerup', 'pointercancel'].forEach(ev => $('joy').addEventListener(ev, joyEnd));
 
 load();
 log('Listo. Enciende a Capri y toca "Conectar".');
